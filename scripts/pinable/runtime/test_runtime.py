@@ -25,11 +25,12 @@ class RuntimeTests(unittest.TestCase):
     def test_config(self):
         self.assertEqual(r.settings()["targets"], list(r.TARGETS))
 
-    def test_node_watch_fix_cannot_be_downgraded(self):
+    def test_windows_watch_and_security_fixes_cannot_be_downgraded(self):
         config = r.settings()
-        config['nodeVersion'] = 'v24.16.0'
-        with patch.object(r, 'read_json', return_value=config):
-            with self.assertRaisesRegex(ValueError, 'short-path'): r.settings()
+        for version in ('v24.16.0', 'v24.21.0', 'v24.22.0'):
+            config['nodeVersion'] = version
+            with self.subTest(version=version), patch.object(r, 'read_json', return_value=config):
+                with self.assertRaisesRegex(ValueError, 'security fixes and the Windows short-path'): r.settings()
 
     def test_build_node_version_matches_bundle_pin(self):
         workflow = (r.ROOT / '.github/workflows/pinable-desktop-runtime.yml').read_text()

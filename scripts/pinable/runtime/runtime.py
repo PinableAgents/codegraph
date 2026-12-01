@@ -56,8 +56,8 @@ def settings() -> dict:
     require(config.get("schemaVersion") == 1, "unsupported runtime configuration")
     require(re.fullmatch(r"v24\.\d+\.\d+", config["nodeVersion"]) is not None,
             "nodeVersion must be an explicit supported Node 24 version")
-    require(tuple(map(int, config["nodeVersion"][1:].split("."))) >= (24, 21, 0),
-            "Node >=24.21.0 is required for the Windows short-path fs.watch fix")
+    require(tuple(map(int, config["nodeVersion"][1:].split("."))) >= (24, 22, 1),
+            "Node >=24.22.1 is required for security fixes and the Windows short-path fs.watch fix")
     require(config["targets"] == list(TARGETS), "target matrix must contain all six targets in canonical order")
     require(config["releasePrefix"] == "pinable-runtime-v", "unexpected release namespace")
     return config

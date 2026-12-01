@@ -1,6 +1,10 @@
 name: Pinable desktop runtimes
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch: {}
 
 permissions:
@@ -32,7 +36,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.21.0'
+          node-version: '24.23.0'
           cache: npm
       - uses: actions/setup-python@v6
         with:
@@ -195,8 +199,8 @@ jobs:
 
   publish:
     needs: collect
-    # Opt back in only after Desktop can migrate from the legacy 1.6.5 release.
-    if: ${{ false }}
+    # Publish only after the full release set is verified on the fork's main branch.
+    if: ${{ github.repository == 'PinableAgents/codegraph' && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:

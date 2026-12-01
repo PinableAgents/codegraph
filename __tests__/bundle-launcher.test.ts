@@ -148,15 +148,21 @@ describe('bundled launchers (#1278)', () => {
 
 describe('bundled Node runtime (#2617)', () => {
   it('ships a Node 24 release with the fix for the Windows abort at exit', () => {
-    // The release workflow passes only the target, so the recipe's default
-    // version is the Node every release bundles.
-    const workflow = fs.readFileSync(path.resolve('.github/workflows/release.yml'), 'utf8');
-    const calls = workflow.match(/build-bundle\.sh[^\r\n]*/g) ?? [];
-    expect(calls.length).toBeGreaterThan(0);
-    for (const call of calls) expect(call.trim()).toBe('build-bundle.sh "$t"');
+    // Pinable Desktop ships the Go/Python runtime, not the upstream shell
+    // archive. Check that the actual publishing workflow invokes this builder
+    // without a version override and installs the same Node for preparation.
+    const workflow = fs.readFileSync(path.resolve('.github/workflows/pinable-desktop-runtime.yml'), 'utf8');
+    const calls = workflow.match(/python scripts\/pinable\/runtime\/runtime\.py bundle[^\r\n]*(?:\r?\n {10}--[^\r\n]*)*/g) ?? [];
+    expect(calls.map(call => call.replace(/\s+/g, ' '))).toEqual([
+      "python scripts/pinable/runtime/runtime.py bundle --target '${{ matrix.target }}'" +
+      " --kernel 'codegraph-kernel/target/${{ matrix.triple }}/release/${{ matrix.library }}'" +
+      " --launcher release/native-launcher",
+    ]);
 
-    const pin = /^NODE_VERSION="\$\{2:-v(\d+)\.(\d+)\.(\d+)\}"\r?$/m.exec(recipe);
-    expect(pin, 'default NODE_VERSION in scripts/build-bundle.sh').not.toBeNull();
+    const config = JSON.parse(fs.readFileSync(path.resolve('.pinable/runtime.json'), 'utf8'));
+    const pin = /^v(\d+)\.(\d+)\.(\d+)$/.exec(config.nodeVersion);
+    expect(pin, 'Node pin in .pinable/runtime.json').not.toBeNull();
+    expect(workflow).toContain(`node-version: '${config.nodeVersion.slice(1)}'`);
     const [major, minor] = pin!.slice(1, 3).map(Number);
     // The CLI refuses to run on Node 25 and later.
     expect(major).toBe(24);

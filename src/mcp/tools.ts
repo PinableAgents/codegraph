@@ -97,6 +97,8 @@ import {
   symbolsInSpans,
 } from './explore-dedup';
 import {
+  namedSymbolAnchors,
+  type NamedSymbolAnchors,
   oneSymbolDefinitions,
   oneSymbolQueryName,
   renderOneSymbolAnswer,
@@ -318,6 +320,121 @@ export interface ExploreOutputBudget {
    * advisory — the server NEVER rejects or rate-limits extra explore calls.
    */
   includeBudgetNote: boolean;
+}
+
+/**
+ * Below this an answer is framed as the small tiers frame theirs: no
+ * relationships section, no list of further files, no advisory note on how
+ * many calls a project takes. Those are 3,000 characters and more whatever the
+ * query, which a 24,000-character answer carries easily and a 9,000-character
+ * one is a third of. The note that says what was shown whole and what was cut
+ * stays: it is what the answer owes the reader, at any size.
+ */
+const LEAN_FRAME_BELOW_CHARS = 18000;
+
+/** `budget` held to `chars`, with the small tiers' frame when that is a small answer. */
+function heldTo(budget: ExploreOutputBudget, chars: number): ExploreOutputBudget {
+  const lean = chars < LEAN_FRAME_BELOW_CHARS
+    ? { includeRelationships: false, includeAdditionalFiles: false, includeBudgetNote: false }
+    : {};
+  return { ...budget, ...lean, maxOutputChars: chars, maxCharsPerFile: Math.min(budget.maxCharsPerFile, chars) };
+}
+
+/**
+ * What a small answer holds beside source once it is framed lean: the blast
+ * radius and the file headers.
+ */
+const NAMED_SIZING_FRAME_CHARS = 2500;
+/** The least such an answer keeps for the code around the named symbols. */
+const NAMED_SIZING_MIN_CONTEXT_CHARS = 4000;
+/** A rendered source line, with its number: measured mean across the README repos. */
+const NAMED_SIZING_CHARS_PER_LINE = 60;
+
+/**
+ * `budget` for a query anchored on named symbols, sized to the code those
+ * names stand for: the answer's frame, the symbols' own source, and as much
+ * again for the code around them (the path between them, their callers), never
+ * less than 4,000 characters of it. Never more than the tier's budget, so
+ * naming large symbols changes nothing, and a larger project never gets less
+ * than a smaller one for the same names. A small answer is framed lean (see
+ * `LEAN_FRAME_BELOW_CHARS`).
+ *
+ * Without it every such answer was filled to the tier's ceiling: four helper
+ * functions of 58 lines came back as 483 lines, most of it code the query had
+ * not named. An agent that gets 25,000 characters for a question grep answers
+ * in 350 stops asking, and runs grep for the next thirty lookups.
+ *
+ * The frame is counted because it is spent first: sized without it, two
+ * ten-line functions left 500 characters for their own file.
+ */
+export function sizedToNamedSymbols(budget: ExploreOutputBudget, defs: readonly Node[]): ExploreOutputBudget {
+  const lines = defs.reduce((sum, def) => sum + Math.max(1, (def.endLine ?? def.startLine) - def.startLine + 1), 0);
+  const source = lines * NAMED_SIZING_CHARS_PER_LINE;
+  const sized = NAMED_SIZING_FRAME_CHARS + source + Math.max(source, NAMED_SIZING_MIN_CONTEXT_CHARS);
+  if (sized >= budget.maxOutputChars) return budget;
+  return heldTo(budget, sized);
+}
+
+/**
+ * The names an anchored query asked for that an answer shows: for each, the
+ * first line of at least one of its definitions is in `emitted`. A name with
+ * two or three definitions is shown by one, since the answer ranks namesakes
+ * and may leave the least central out, as the general path does. `emitted` is
+ * what the answer sends and what the session already holds of the files in it:
+ * a definition an earlier call sent, which this one points back to, is shown.
+ */
+export function namedSymbolsShown(
+  defs: readonly Node[],
+  emitted: ReadonlyArray<{ path: string; ranges: readonly ExploreLineRange[] }>,
+): Set<string> {
+  const shown = new Set<string>();
+  for (const def of defs) {
+    if (shown.has(def.name)) continue;
+    if (emitted.some((file) => file.path === def.filePath
+      && file.ranges.some((r) => r.start <= def.startLine && def.startLine <= r.end))) shown.add(def.name);
+  }
+  return shown;
+}
+
+/** Whether an answer shows every symbol an anchored query named (see {@link namedSymbolsShown}). */
+export function showsEveryNamedSymbol(
+  defs: readonly Node[],
+  emitted: ReadonlyArray<{ path: string; ranges: readonly ExploreLineRange[] }>,
+): boolean {
+  return namedSymbolsShown(defs, emitted).size === new Set(defs.map((def) => def.name)).size;
+}
+
+/** Lines shown of a container an anchored query named, whose whole range is not rendered. */
+const NAMED_ENVELOPE_OPENING_LINES = 3;
+
+/** The least a capped answer may be: its frame, and a function or two of source. */
+export const MIN_EXPLORE_CAP_CHARS = 6000;
+
+/**
+ * `budget` with its answer held to `cap` characters, as a host sets it in
+ * `CODEGRAPH_EXPLORE_MAX_CHARS`. The tiers are sized for an agent that answers a
+ * question from one or two explore calls and reads nothing else. An agent that
+ * edits code asks more often and for less, and pays for every answer again on
+ * each later turn: measured on such agents, three answers a run at the tier's
+ * ceiling brought in four times the text they saved in file reads. A host that
+ * pays that way can ask for smaller answers; the default is unchanged.
+ *
+ * A cap is never less than {@link MIN_EXPLORE_CAP_CHARS} and never raises a
+ * tier. Anything that is not a whole number leaves the budget as it is.
+ *
+ * Like a tier's own budget it is what the answer is built to, not the longest
+ * the text can be: every budget has a hard ceiling half again above it (see
+ * `hardCeiling`), which the closing notes and the allocator's bounded
+ * overshoot may use. Measured at a cap of 8,000 over three real projects (579
+ * questions): 85% of the answers were past 8,000 characters, most between
+ * 10,000 and 12,000, and none past 12,000. A host that needs a hard limit of N
+ * sets two thirds of N.
+ */
+export function cappedExploreBudget(budget: ExploreOutputBudget, cap: string | undefined): ExploreOutputBudget {
+  if (cap === undefined || !/^\d+$/.test(cap.trim())) return budget;
+  const chars = Math.max(MIN_EXPLORE_CAP_CHARS, Number(cap.trim()));
+  if (chars >= budget.maxOutputChars) return budget;
+  return heldTo(budget, chars);
 }
 
 export function getExploreOutputBudget(fileCount: number): ExploreOutputBudget {
@@ -3420,6 +3537,9 @@ export class ToolHandler {
     const results = cg.searchNodes(query, {
       limit,
       kinds: kind ? [kind as NodeKind] : undefined,
+      // A field of an object literal with no node of its own (#3408) is a
+      // match to list like any other: name, file and line.
+      listedMembers: true,
     });
 
     if (results.length === 0) {
@@ -4474,7 +4594,17 @@ export class ToolHandler {
    * `getExploreOutputBudget` — see #185 for why a fixed 35k cap was a
    * tax on small projects while earning its keep on large ones.
    */
-  private async handleExplore(args: Record<string, unknown>): Promise<ToolResult> {
+  /** Whether an object literal lists a member of exactly this name (#3408): it is then in the index, though no node has the name. */
+  private isListedMemberName(cg: CodeGraph, name: string): boolean {
+    try {
+      const lower = name.toLowerCase();
+      return cg.findObjectMembers(name, { limit: 1 }).some((r) => r.node.name.toLowerCase() === lower);
+    } catch {
+      return false;
+    }
+  }
+
+  private async handleExplore(args: Record<string, unknown>, namedSizing = true): Promise<ToolResult> {
     const rawQuery = this.validateString(args.query, 'query');
     if (typeof rawQuery !== 'string') return rawQuery;
     // One normalization point so the flow-builder, relevance search, and
@@ -4498,7 +4628,8 @@ export class ToolHandler {
     } catch {
       budget = getExploreOutputBudget(Infinity);
     }
-    const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
+    budget = cappedExploreBudget(budget, process.env.CODEGRAPH_EXPLORE_MAX_CHARS);
+    let maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
 
     // File paths named in the query become PINNED files: guaranteed admission,
     // top of the rank order, funded first — and their span is REMOVED from the
@@ -4559,6 +4690,43 @@ export class ToolHandler {
       if (oneSymbol) return oneSymbol;
     }
 
+    // A query that names two or more symbols the index defines —
+    // `goStatementEnd goHeaderValueEnd goValueIsCall`, or `getCallSites
+    // getIncomingEdges callers order` — asks about that code, whatever other
+    // words it holds. The answer is gathered from those definitions and sized
+    // to them (see `sizedToNamedSymbols`). Null for every other query, which
+    // keeps the tier's budget and the word search. A pinned file or line is
+    // the general path's, as it is for the one-symbol answer.
+    let anchors: NamedSymbolAnchors | null = null;
+    if (
+      pinnedFiles.length === 0 && unresolvedPathSpans.length === 0 && lineAnchors.length === 0
+      && namedSizing && process.env.CODEGRAPH_EXPLORE_NAMED_SIZING !== '0'
+    ) {
+      try {
+        anchors = namedSymbolAnchors(cg, matchQuery);
+      } catch { /* never fail an explore call: the query keeps the general answer */ }
+    }
+    if (anchors) budget = sizedToNamedSymbols(budget, anchors.defs);
+    // The files an anchored query's names are defined in ARE its answer: each is
+    // kept whatever the score floor and the relevance gate make of it, sorted
+    // ahead of every file but a pinned one, never cliffed, and given a slot. The
+    // tier's default file count is for a description, where the fifth file is a
+    // guess; eight names defined in eight files had three of them left out, by
+    // the general path as well. Measured on three real projects: 83 of 288
+    // questions naming two to eight symbols were missing a named definition,
+    // and in 184 of those 195 definitions the file was not in the answer at all.
+    // A `maxFiles` the caller passed is the caller's to keep.
+    //
+    // SECURITY (#383): a config key is a name like any other, but its line on
+    // disk is `key = <secret>` and is never rendered. It is an anchor to search
+    // by and to list; its file is no file of the answer, and it is nothing the
+    // finished answer is checked for. The first version of this kept every
+    // anchor's file and printed `spring.datasource.password=sk-live-…` for a
+    // query that named the key; `config-secret-redaction.test.ts` caught it.
+    const shownDefs = (anchors?.defs ?? []).filter((def) => !isConfigLeafNode(def));
+    const anchorFiles = new Set<string>(shownDefs.map((def) => def.filePath));
+    if (anchors && args.maxFiles === undefined) maxFiles = clamp(Math.max(maxFiles, anchorFiles.size), 1, 20);
+
     // A same-named file the span did not pin is named in the summary line, so
     // an agent that did mean it sees where it went instead of a silent drop.
     const setAsideNote = setAsideMatches.map((s) => {
@@ -4606,6 +4774,12 @@ export class ToolHandler {
       string,
       { ranges: ExploreLineRange[]; bytes: number; fingerprint?: string }
     >();
+    /**
+     * What the session already holds of each file rendered here (CG-18), for
+     * the check that an anchored answer shows what it named: a definition the
+     * agent was sent by an earlier call, and is pointed back to, is shown.
+     */
+    const heldByFile = new Map<string, readonly ExploreLineRange[]>();
     const noteEmitted = (
       fp: string,
       ranges: ExploreLineRange[],
@@ -4632,7 +4806,28 @@ export class ToolHandler {
       traversalDepth: 3,
       maxNodes: 200,
       minScore: 0.2,
+      // The query's words are then matched as exact names and no other way.
+      // Looked up by its parts, `goValueIsCall` ("value", "is", "call") seeded
+      // `Call` in the C++ resolver and `head` in another language's, and a word
+      // beside the names ("order", "statement") seeded every symbol with that
+      // word in it: all of it took the budget from the code asked for. The
+      // words still rank what the graph gathers around the names.
+      ...(anchors ? { seedNames: [], exactNamesOnly: true, exactNames: [...new Set([...anchors.names, ...anchors.written])] } : {}),
     });
+
+    // The definitions an anchored query names ARE its answer, whether or not
+    // the search above reached them. It takes fewer kinds than a name can
+    // define (a property, a field, an enum member are none of them), and before
+    // it was handed the names it missed every one with a digit in it: a query
+    // of such names then gathered nothing and was answered "No relevant code
+    // found", where the word search it replaced had found them. Entered as
+    // entry points, so the code around them is gathered as for any other.
+    if (anchors) {
+      for (const def of anchors.defs) {
+        if (!subgraph.nodes.has(def.id)) subgraph.nodes.set(def.id, def);
+        if (!subgraph.roots.includes(def.id)) subgraph.roots.push(def.id);
+      }
+    }
 
     // Pinned files' symbols enter the gather unconditionally — the agent named
     // the file itself, so its contents ARE the answer regardless of what the
@@ -4799,6 +4994,17 @@ export class ToolHandler {
       return owned;
     };
 
+    // The members the search matched as members (#3408; Subgraph.memberRoots),
+    // and by their names in small letters.
+    const matchedMemberIds = new Set(subgraph.memberRoots ?? []);
+    const matchedMembersByName = new Map<string, Node[]>();
+    for (const id of matchedMemberIds) {
+      const member = subgraph.nodes.get(id);
+      if (!member) continue;
+      const key = member.name.toLowerCase();
+      matchedMembersByName.set(key, [...(matchedMembersByName.get(key) ?? []), member]);
+    }
+
     const namedSeedIds = new Set<string>();
     // The subset of named seeds that earns the named-FIRST sort tier. We still
     // SEED every ≤3-def name (so RWR / flow ranking is unchanged), but only the
@@ -4936,7 +5142,17 @@ export class ToolHandler {
             .sort((a, b) => a.name.length - b.name.length)
             .slice(0, 3);
         }
-        if (raw.length === 0 && cands.length === 0 && isIdentifierShapedToken(t)) unresolvedNamedTokens.push(t);
+        // A member the query names, which the search matched as one (#3408):
+        // an interface's property, a class's field, an object literal's field
+        // with a node or listed by name. The agent asked for it by name as
+        // surely as for a function.
+        const namedMembers = isPreciseToken(t) ? matchedMembersByName.get(t.toLowerCase()) ?? [] : [];
+        for (const member of namedMembers) {
+          namedSeedIds.add(member.id);
+          tierSeedIds.add(member.id);
+        }
+        if (raw.length === 0 && cands.length === 0 && namedMembers.length === 0 && isIdentifierShapedToken(t)
+          && !this.isListedMemberName(cg, t)) unresolvedNamedTokens.push(t);
         // Bare lowercase words only seed defs their query-siblings corroborate
         // (see the NL-stopword guard above). Filtering CANDS (not picks) applies
         // the guard uniformly to both branches below, including the >3-def
@@ -5079,6 +5295,9 @@ export class ToolHandler {
         ? TYPE_MEMBER_RELEVANCE_WEIGHT
         : RELEVANCE_KIND_WEIGHT[node.kind] ?? DEFAULT_RELEVANCE_KIND_WEIGHT;
       if (!probeIsolation || !(signatureOnly || WEAK_RELEVANCE_KINDS.has(node.kind))) return weight;
+      // A member the query matched as a member is evidence by that match:
+      // nothing uses a field of an object literal as far as the graph records.
+      if (matchedMemberIds.has(node.id)) return weight;
       return isUsageIsolated(node) ? ISOLATED_WEAK_KIND_WEIGHT : weight;
     };
 
@@ -5407,6 +5626,17 @@ export class ToolHandler {
       diag?.setRelevanceGate(maxGraph, 0, false, relevantFiles.length);
     }
 
+    // (See `anchorFiles`.)
+    for (const fp of anchorFiles) {
+      if (relevantFiles.some(([f]) => f === fp)) continue;
+      let group = fileGroups.get(fp);
+      if (!group) { group = { nodes: [], score: 0, peripheral: 0 }; fileGroups.set(fp, group); }
+      for (const def of shownDefs) {
+        if (def.filePath === fp && !group.nodes.some((n) => n.id === def.id)) group.nodes.push(def);
+      }
+      relevantFiles.push([fp, group]);
+    }
+
     // Sort files: graph-central first, then distinct-term match, then the
     // existing low-value/generated/score tiebreaks.
     // Files that DEFINE a symbol the agent NAMED. These sort first — ahead of
@@ -5425,6 +5655,7 @@ export class ToolHandler {
     // buried-rescue pass) is the lexically-dissimilar answer; give it the named
     // tier so it isn't buried under files that merely share surface words (#1064).
     for (const fp of changeSurfaceFiles) namedSeedFiles.add(fp);
+    for (const fp of anchorFiles) namedSeedFiles.add(fp);
 
     // Multi-term corroboration tier: a file that is BOTH (a) an entry/central file
     // (a search root, named seed, or graph-central hub — i.e. structurally part of
@@ -5458,6 +5689,11 @@ export class ToolHandler {
       const bPin = pinnedSet.has(b[0]) ? 1 : 0;
       if (aPin !== bPin) return bPin - aPin;
       if (aPin && bPin) return (pinnedOrder.get(a[0]) ?? 0) - (pinnedOrder.get(b[0]) ?? 0);
+
+      // Then the files an anchored query's names are defined in (see `anchorFiles`).
+      const aAnchor = anchorFiles.has(a[0]) ? 1 : 0;
+      const bAnchor = anchorFiles.has(b[0]) ? 1 : 0;
+      if (aAnchor !== bAnchor) return bAnchor - aAnchor;
 
       // Agent-named files next (it asked for a symbol defined here by name).
       const aNamed = namedSeedFiles.has(a[0]) ? 1 : 0;
@@ -5659,7 +5895,7 @@ export class ToolHandler {
         // answer to the question as asked, and clipping it is what sends the
         // agent to Read — the exact reason the spine gets this treatment.
         spine: group.nodes.some((n) => flow.pathNodeIds.has(n.id) || exactNodeIds.has(n.id))
-          || anchorSpans.has(fp),
+          || anchorSpans.has(fp) || anchorFiles.has(fp),
         pinned: pinnedSet.has(fp),
         named: namedSeedFiles.has(fp),
       })),
@@ -5985,6 +6221,13 @@ export class ToolHandler {
         unsettledSoft = 0;
       }
       const [filePath, group] = sortedFiles[fileIndex]!;
+      // SECURITY (#383): whatever brought a file this far, one that holds a
+      // config key is not rendered. The grouping above never adds such a node;
+      // this is for the path that is written next and forgets to ask.
+      if (group.nodes.some(isConfigLeafNode)) {
+        diag?.recordSkip(filePath, 'unreadable');
+        continue;
+      }
       if (filesIncluded >= maxFiles) {
         if (diag) for (const [fp] of sortedFiles) diag.recordSkip(fp, 'max-files');
         break;
@@ -6104,6 +6347,7 @@ export class ToolHandler {
       // is ever dropped.
       const fingerprint = fileFingerprint(fileContent);
       const served = dedupEnabled ? servedRangesForFile(priorCalls, filePath, fingerprint) : [];
+      if (served.length > 0) heldByFile.set(filePath, served);
       /** Render one line span exactly as the render paths do. */
       const renderSpan = (r: ExploreLineRange): string => {
         const slice = fileLines.slice(r.start - 1, r.end).join('\n');
@@ -6920,6 +7164,27 @@ export class ToolHandler {
             named: namedSeedIds.has(n.id) || flow.namedNodeIds.has(n.id), definition: true,
           };
         });
+
+      // A container an anchored query NAMED keeps its opening lines. Its range is
+      // dropped above with every other envelope's, so that its members are shown
+      // and not its first screen; but then nothing shows where the class the query
+      // asked about begins, unless a member that happens to sit under its first
+      // line was gathered. Measured over the README's languages: a class named
+      // beside one of its methods lost its declaration in 59 of 668 such answers.
+      // A few lines, marked as named and not as the whole definition, so the
+      // notes on what was shown whole stay true.
+      if (anchors) {
+        const anchored = new Set(anchors.defs.map((def) => def.id));
+        for (const n of rangeNodes.values()) {
+          if (!anchored.has(n.id) || n.kind === 'file' || !ENVELOPE_KINDS.has(n.kind)) continue;
+          if ((n.endLine - n.startLine + 1) <= fileLines.length * 0.5) continue;
+          ranges.push({
+            start: n.startLine, end: Math.min(n.endLine, n.startLine + NAMED_ENVELOPE_OPENING_LINES - 1),
+            name: n.name, kind: n.kind, importance: 9, spine: false, qualifiedName: n.qualifiedName,
+            named: true, definition: false,
+          });
+        }
+      }
 
       // Add edge source locations in this file — captures template references
       // (component usages, event handlers) that aren't nodes themselves.
@@ -8124,6 +8389,27 @@ export class ToolHandler {
       });
       sourceBytes += emitted.bytes;
     }
+    // An answer anchored on named symbols must show them: that is all the
+    // smaller size is for. Where one is missing, the query is answered again as
+    // any other is, with the word search and the tier's own budget (the answer
+    // it had before there was an anchored one), and that answer is the one
+    // returned if it shows a named definition this one does not. So anchoring
+    // can make an answer smaller and never costs a definition the general path
+    // shows. Where the general answer shows no more of what was named (it has
+    // the same file limit, and a symbol that is most of a large file fits
+    // neither), the smaller answer stands: a longer one that is missing the
+    // same definitions is worse.
+    if (anchors) {
+      const held = [...heldByFile].map(([path, ranges]) => ({ path, ranges }));
+      const mine = namedSymbolsShown(shownDefs, [...emittedFiles, ...held]);
+      if (mine.size < new Set(shownDefs.map((def) => def.name)).size) {
+        const general = await this.handleExplore(args, false);
+        const theirs = namedSymbolsShown(shownDefs, [...(general[EXPLORE_EMISSION_KEY]?.files ?? []), ...held]);
+        const generalShowsMore = [...theirs].some((name) => !mine.has(name));
+        if (generalShowsMore) return general;
+      }
+    }
+
     // Include graph-only and omitted/deleted files, not just emitted source.
     const answerPaths = new Set(fileGroups.keys());
     for (const id of [...flow.pathNodeIds, ...flow.namedNodeIds]) {
@@ -8521,7 +8807,11 @@ export class ToolHandler {
     if (opts.symbolsOnly) {
       const out = [`**${filePath}**${testLabel} — ${nodes.length} symbol${nodes.length === 1 ? '' : 's'}, ${depSummary}`, ''];
       if (nodes.length) out.push(...symbolMap('**Symbols**'));
-      else out.push('_No indexed symbols in this file._');
+      // A file over the size limit is tracked but never parsed. Say that, so
+      // an empty map is not read as an empty file.
+      else if ((resolved.errors ?? []).some((e) => e.code === 'size_exceeded')) {
+        out.push(`_Not indexed: at ${(resolved.size / 1024 / 1024).toFixed(1)} MB this file is over the size limit for source files, so the graph holds none of its symbols and no caller of them. Read the file directly._`);
+      } else out.push('_No indexed symbols in this file._');
       out.push('', '> Drop `symbolsOnly` (or pass `offset`/`limit`) to read the source, like Read.');
       return this.textResult(this.truncateOutput(out.join('\n')));
     }
@@ -9139,6 +9429,11 @@ export class ToolHandler {
         const isGen = cg.generatedFilePredicate(exact.map((n) => n.filePath));
         return [...exact].sort((a, b) => (isGen(a.filePath) ? 1 : 0) - (isGen(b.filePath) ? 1 : 0));
       }
+      // A field of an object literal that has no node (#3408) is defined all
+      // the same: every member of that name its object lists, each where it is.
+      const lower = symbol.toLowerCase();
+      const listed = cg.findObjectMembers(symbol, { limit: 10 }).map((r) => r.node).filter((n) => n.name.toLowerCase() === lower);
+      if (listed.length > 0) return listed;
       // No exact match — use the single top fuzzy result (e.g. a file basename).
       const fuzzy = cg.searchNodes(symbol, { limit: 10 });
       return fuzzy[0] ? [fuzzy[0].node] : [];
