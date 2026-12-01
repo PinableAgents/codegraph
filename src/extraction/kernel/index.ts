@@ -20,6 +20,7 @@ import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
 import { EXTRACTORS } from '../languages';
 import { getKernel, kernelSupports } from './loader';
 import { decodeExtractBuffers } from './decode';
+import { pushAll } from '../../utils';
 import {
   KERNEL_ABI_VERSION as LAYOUT_ABI,
   META as LAYOUT_META,
@@ -153,6 +154,19 @@ function keepsReExportsAsWritten(source: string, pre: string, language: Language
   return pre !== source && EXTRACTORS[language]?.reExportAsWritten?.(source) === true;
 }
 
+/**
+ * Whether the kernel stored a stand-in that the language's `preParse` wrote
+ * where the file writes something else (`readAsWritten`: a reserved word as a
+ * JSX name, #3498). The kernel reads the bytes it parsed, so the file is then
+ * the wasm extractor's, which reads it as written. Nearly every such file
+ * stores none: the renamed word is an attribute's name in a function's body.
+ */
+function storesStandIn(source: string, pre: string, language: Language, arena: Buffer): boolean {
+  if (pre === source) return false;
+  const extractor = EXTRACTORS[language];
+  return extractor?.standInStored?.(arena) === true;
+}
+
 /** Each re-export import node's signature, read from `source` by the node's span. */
 function restoreReExportSignatures(result: ExtractionResult, source: string): void {
   let lineStarts: number[] | null = null;
@@ -269,6 +283,10 @@ export function tryKernelExtractRaw(
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
     }
+    if (storesStandIn(source, pre, language, buffers.arena)) {
+      deferSlot = { filePath, source, language, pre };
+      return null;
+    }
     const counts = {
       nodes: meta.readUInt32LE(LAYOUT_META.nodeCount),
       edges: meta.readUInt32LE(LAYOUT_META.edgeCount),
@@ -324,7 +342,7 @@ export function materializeKernelResult(
   );
   decoded.durationMs = result.durationMs;
   // References read beside the tables (a CommonJS `require`) ride on the transport.
-  if (result.unresolvedReferences.length > 0) decoded.unresolvedReferences.push(...result.unresolvedReferences);
+  if (result.unresolvedReferences.length > 0) pushAll(decoded.unresolvedReferences, result.unresolvedReferences);
   return decoded;
 }
 
@@ -351,11 +369,15 @@ export function tryKernelExtract(
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
     const buffers = kernel.extractFile(filePath, pre, language, budgetMs);
+    if (storesStandIn(source, pre, language, buffers.arena)) {
+      deferSlot = { filePath, source, language, pre };
+      return null;
+    }
     const result = decodeExtractBuffers(buffers, filePath, language);
     if (keepsReExportsAsWritten(source, pre, language)) restoreReExportSignatures(result, source);
     POST_PASSES[language]?.(result, source);
     // Read beside the tables, as TreeSitterExtractor does (a CommonJS `require`).
-    result.unresolvedReferences.push(...commonJsRequireRefs(filePath, source, language));
+    pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));
     result.durationMs = Date.now() - t0;
     return result;
   } catch (err) {

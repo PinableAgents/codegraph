@@ -153,6 +153,104 @@ fn is_static_object_key(kind: &str) -> bool {
     matches!(kind, "property_identifier" | "string" | "number")
 }
 
+/// OBJECT_DATA_MEMBER_* (tree-sitter.ts, #3408): how deep a named literal's
+/// data members are followed (a bound on the recursion, nothing a person
+/// writes), and how much of a member's value its signature shows.
+const OBJECT_DATA_MEMBER_MAX_DEPTH: usize = 32;
+const OBJECT_DATA_MEMBER_VALUE_CHARS: usize = 60;
+
+/// INIT_SIGNATURE_CHARS (tree-sitter-helpers.ts): as much of an initializer as its
+/// owner's signature shows, in UTF-16 units. The members of a longer literal
+/// are listed for the owner by name.
+const INIT_SIGNATURE_CHARS: usize = 100;
+
+/// A member that holds the literal a documented member was found in, and has
+/// no node until one is (walk_object_data_members).
+struct DataMemberHolder<'t> {
+    member: Node<'t>,
+    name: String,
+    made: bool,
+}
+
+/// ObjectMemberList (tree-sitter.ts): the members being listed for one owner,
+/// as the two strings src/search/object-member-names.ts describes, built in
+/// place. `line` is the last listed member's.
+#[derive(Default)]
+struct ObjectMemberList {
+    names: String,
+    lines: String,
+    line: u32,
+}
+
+impl ObjectMemberList {
+    /// A token of `names`, after a space unless it is the first.
+    fn push_token(&mut self, token: &str) {
+        if !self.names.is_empty() {
+            self.names.push(' ');
+        }
+        self.names.push_str(token);
+    }
+}
+
+/// `Number.prototype.toString(36)` of a line count.
+fn push_base36(out: &mut String, mut n: u32) {
+    let mut digits = [0u8; 7];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize];
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or("0"));
+}
+
+/// objectKeyName (tree-sitter.ts) without the copy: `text` less one leading
+/// and one trailing quote character (`'`, `"`, or backtick).
+fn object_key_name_of(text: &str) -> &str {
+    let is_quote = |b: u8| b == b'\'' || b == b'"' || b == b'`';
+    let bytes = text.as_bytes();
+    let from = usize::from(bytes.first().is_some_and(|&b| is_quote(b)));
+    let to = bytes.len() - usize::from(bytes.len() > from && bytes.last().is_some_and(|&b| is_quote(b)));
+    &text[from..to]
+}
+
+/// indexedMemberName (object-member-names.ts): `name` with a `.` before each
+/// word a capital begins, `apiBaseUrl` → `api.Base.Url`, `HTMLParser` →
+/// `HTML.Parser`. ASCII, as every listed name is (is_data_member_name).
+fn push_indexed_member_name(out: &mut String, name: &str) {
+    let bytes = name.as_bytes();
+    let mut from = 0;
+    for i in 1..bytes.len() {
+        if !bytes[i].is_ascii_uppercase() {
+            continue;
+        }
+        let before = bytes[i - 1];
+        let after_lower_or_digit = before.is_ascii_lowercase() || before.is_ascii_digit();
+        let ends_run = before.is_ascii_uppercase() && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        if after_lower_or_digit || ends_run {
+            out.push_str(&name[from..i]);
+            out.push('.');
+            from = i;
+        }
+    }
+    out.push_str(&name[from..]);
+}
+
+/// OBJECT_DATA_MEMBER_NAME (tree-sitter.ts, #3408): a key that reads as a name,
+/// `/^[A-Za-z_$][A-Za-z0-9_$]*$/` — `timeoutMs`, `'timeout_ms'`; not `'en-US'`,
+/// `'/checkout'` or `42`.
+fn is_data_member_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
 /// HOST_GLOBAL_ROOTS (tree-sitter.ts, #2300): `window.App = {…}` defines the
 /// global `App`. (`self` is usually `var self = this` in page code, not the global.)
 fn is_host_global_root(name: &str) -> bool {
@@ -199,7 +297,7 @@ pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
     variant: Variant,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -225,6 +323,16 @@ pub struct Walker<'t> {
     object_path_owners: HashMap<u32, String>,
     /// ownsObjectLiterals: false for a generated or minified bundle (#2300).
     owns_objects: bool,
+    /// commentMarks (tree-sitter.ts, #3408): every byte offset where a comment
+    /// could begin, in order, read from the source the first time a literal asks.
+    comment_marks: std::cell::OnceCell<Vec<u32>>,
+    /// The grammar's ids for a pair's `key` and `value` fields, looked up once:
+    /// walk_object_data_members asks every member of every listed literal for
+    /// both, and a lookup by name finds the id again each time.
+    pair_fields: std::cell::OnceCell<(u16, u16)>,
+    /// fileMemberList (tree-sitter.ts): the members the file lists for the
+    /// values no declaration holds, written onto its row when the walk ends.
+    file_member_list: Option<ObjectMemberList>,
     /// The functions and classes each scope declares, by (scope row, name):
     /// what a `Ctor.prototype.m = function () {…}` or `Ctor.m = function () {…}`
     /// written in that scope hangs its method on (#2966). Mirrors
@@ -233,6 +341,9 @@ pub struct Walker<'t> {
     /// The function of a `module.exports = {…}` member being extracted: the
     /// module exports it (#2966). Mirrors TreeSitterExtractor.exportedMemberFn.
     exported_member_fn: Option<usize>,
+    /// The names a later statement exports, read from the source the first
+    /// time one is asked for. See `is_exported_later`.
+    later_exports: std::cell::OnceCell<HashSet<&'t str>>,
 }
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
@@ -282,8 +393,12 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         vue_store_file: None,
         object_path_owners: HashMap::new(),
         owns_objects: !util::is_generated_file(file_path) && !util::is_minified_content(file_path, source),
+        comment_marks: std::cell::OnceCell::new(),
+        pair_fields: std::cell::OnceCell::new(),
+        file_member_list: None,
         scope_declarations: HashMap::new(),
         exported_member_fn: None,
+        later_exports: std::cell::OnceCell::new(),
     };
 
     // File node (TreeSitterExtractor.extract): id `file:<path>`, endLine =
@@ -321,6 +436,9 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // End-of-file passes, in the TS extract() order.
     w.flush_fn_ref_candidates();
     w.flush_value_refs(tree.root_node());
+    if let Some(list) = w.file_member_list.take().filter(|list| !list.names.is_empty()) {
+        w.set_object_members(0, &list);
+    }
     w.stack.pop();
 
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -558,10 +676,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -612,10 +728,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -651,10 +765,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1, walked);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1, walked);
         }
     }
 
@@ -792,10 +904,8 @@ impl<'t> Walker<'t> {
         }
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -887,10 +997,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -1035,11 +1143,9 @@ impl<'t> Walker<'t> {
         if matches!(node.kind(), "arrow_function" | "function_expression" | "generator_function") {
             return "<anonymous>".to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -1093,11 +1199,9 @@ impl<'t> Walker<'t> {
     }
 
     fn has_keyword_child(&self, node: Node, kw: &str) -> bool {
-        for i in 0..node.child_count() {
-            if let Some(c) = node.child(i) {
-                if c.kind() == kw {
-                    return true;
-                }
+        for c in node.children(&mut node.walk()) {
+            if c.kind() == kw {
+                return true;
             }
         }
         false
@@ -1132,18 +1236,15 @@ fn classify_ts_class_member(node: Node) -> Member {
     if !matches!(node.kind(), "public_field_definition" | "field_definition") {
         return Member::Method;
     }
-    for i in 0..node.named_child_count() {
-        let Some(child) = node.named_child(i) else { continue };
+    for child in node.named_children(&mut node.walk()) {
         if matches!(child.kind(), "arrow_function" | "function_expression") {
             return Member::Method;
         }
         if child.kind() == "call_expression" {
             if let Some(args) = child.child_by_field_name("arguments") {
-                for j in 0..args.named_child_count() {
-                    if let Some(arg) = args.named_child(j) {
-                        if matches!(arg.kind(), "arrow_function" | "function_expression") {
-                            return Member::Method;
-                        }
+                for arg in args.named_children(&mut args.walk()) {
+                    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                        return Member::Method;
                     }
                 }
             }
@@ -1165,11 +1266,9 @@ fn resolve_field_body(node: Node) -> Option<Node> {
         }
         if child.kind() == "call_expression" {
             if let Some(args) = child.child_by_field_name("arguments") {
-                for j in 0..args.named_child_count() {
-                    if let Some(arg) = args.named_child(j) {
-                        if matches!(arg.kind(), "arrow_function" | "function_expression") {
-                            return arg.child_by_field_name("body");
-                        }
+                for arg in args.named_children(&mut args.walk()) {
+                    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                        return arg.child_by_field_name("body");
                     }
                 }
             }
@@ -1246,11 +1345,9 @@ fn is_ambient_function_signature(node: Node, file_path: &str) -> bool {
 /// hasExportDeclaration: a statement that exports by name or by assignment
 /// (`export {…}`, `export =`, `export default x`), not by declaring.
 fn has_export_declaration(block: Node) -> bool {
-    for i in 0..block.named_child_count() {
-        if let Some(statement) = block.named_child(i) {
-            if statement.kind() == "export_statement" && statement.child_by_field_name("declaration").is_none() {
-                return true;
-            }
+    for statement in block.named_children(&mut block.walk()) {
+        if statement.kind() == "export_statement" && statement.child_by_field_name("declaration").is_none() {
+            return true;
         }
     }
     false

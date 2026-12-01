@@ -52,6 +52,7 @@ import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
 import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
@@ -63,6 +64,7 @@ import { installFatalHandlers } from './fatal-handler';
 import { relaunchWithWasmRuntimeFlagsIfNeeded } from '../extraction/wasm-runtime-flags';
 import { installCommandSupervision, watchParent } from './command-supervision';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 // Value import, but dependency-free by design so `--help` text can name the
 // default port without dragging node:http into every other subcommand; the
@@ -509,6 +511,15 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
     // failures are indexed but possibly incomplete — say so here, or the run
     // reads as fully clean and the index quietly disagrees with a later
     // re-parse of the same bytes (#1565).
+    // Files over the size limit are stored without being parsed. That is on
+    // purpose, and it used to be silent: "Indexed 1,678 files" with one of
+    // them, 37,000 lines of hand-written source, holding no symbol at all.
+    const oversize = describeOversizeFiles(
+      result.errors
+        .filter((e) => e.code === 'size_exceeded' && e.filePath)
+        .map((e) => ({ path: e.filePath!, size: Number(/\((\d+) > \d+\)/.exec(e.message)?.[1] ?? 0) })),
+    );
+    if (oversize) clack.log.warn(oversize);
     const salvaged = result.errors.filter((e) => e.code === 'salvaged_stripped');
     if (salvaged.length > 0) {
       const sample = salvaged.slice(0, 3).map((e) => e.filePath).filter(Boolean).join(', ');
@@ -1116,6 +1127,12 @@ program
         releaseWriterLock(projectPath, 'rebuild.pid');
       }
     } catch (err) {
+      // The rebuild now takes the write lock before it replaces the database,
+      // so a busy lock is reported here instead of from indexAll's result.
+      if (err instanceof LockUnavailableError) {
+        if (!options.quiet) error(err.message);
+        process.exit(1);
+      }
       error(`Failed to index: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
@@ -1186,6 +1203,11 @@ program
           clack.log.warn('This index was built by an older CodeGraph engine, and sync only re-reads changed files. Run "codegraph index" for a full rebuild.');
         }
 
+        // Up to date and still not whole: the files left out for their size,
+        // whether or not this sync touched them.
+        const oversize = describeOversizeFiles(cg.getIndexHealth().oversize);
+        if (oversize) clack.log.warn(oversize);
+
         clack.outro('Done');
       } finally {
         cg.destroy();
@@ -1201,6 +1223,31 @@ program
 /** Up to three of `paths`, and how many more there are. */
 function samplePaths(paths: string[]): string {
   return paths.slice(0, 3).join(', ') + (paths.length > 3 ? ` (+${formatNumber(paths.length - 3)} more)` : '');
+}
+
+/** A file size as people say it: "1.9 MB", "640 KB". */
+function formatFileSize(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+}
+
+/**
+ * One line naming the source files left out of the graph for their size, or
+ * null when there are none. `init`, `index`, `sync` and `status` all say it:
+ * a file over the limit is tracked but never parsed, and until this line the
+ * only sign of that was a search that came back without it.
+ *
+ * The smallest are named first. A generated parser of 30 MB is what the limit
+ * is for; a file just over it is the one most likely to be written by hand,
+ * and the one a reader needs to see.
+ */
+function describeOversizeFiles(files: { path: string; size: number }[]): string | null {
+  if (files.length === 0) return null;
+  const smallest = [...files].sort((a, b) => a.size - b.size);
+  const named = smallest.slice(0, 3).map((f) => `${f.path} (${formatFileSize(f.size)})`).join(', ');
+  const more = files.length > 3 ? ` (+${formatNumber(files.length - 3)} more)` : '';
+  const one = files.length === 1;
+  return `${formatNumber(files.length)} source ${one ? 'file is' : 'files are'} over the ${formatFileSize(MAX_SOURCE_FILE_SIZE_BYTES)} size limit and not in the graph ${getGlyphs().dash} ` +
+    `${one ? 'its' : 'their'} symbols, callers and impact are missing from every answer: ${named}${more}`;
 }
 
 /**
@@ -1369,6 +1416,12 @@ program
             // Files with a recorded parse error and no symbols from it
             // (#2336); unchanged until the file or the parser changes.
             filesWithParseErrors: health.parseErrors.length,
+            // Source files over the size limit: tracked, never parsed, so
+            // nothing in them is in the graph. The smallest come first: the
+            // ones nearest the limit are the likeliest to be hand-written.
+            filesOverSizeLimit: health.oversize.length,
+            oversizeFiles: [...health.oversize].sort((a, b) => a.size - b.size).slice(0, 50),
+            sizeLimitBytes: MAX_SOURCE_FILE_SIZE_BYTES,
           },
         }));
         cg.destroy();
@@ -1489,6 +1542,9 @@ program
       if (totalChanges === 0 && missingSymbols.length === 0) {
         success('Index is up to date');
       }
+      // Up to date and still not whole: files left out for their size.
+      const oversize = describeOversizeFiles(health.oversize);
+      if (oversize) warn(oversize);
       console.log();
 
       // Re-index hint: the index was built by an older engine than the one now
@@ -1543,6 +1599,8 @@ program
         // long-standing bare-array contract of `query --json` (#1639).
         limit: limit + 1,
         kinds: options.kind ? [options.kind as any] : undefined,
+        // As `codegraph_search` does: the fields object literals list by name (#3408).
+        listedMembers: true,
       });
 
       // Mirror the MCP search down-rank so the CLI also surfaces the
@@ -1698,12 +1756,13 @@ program
 /**
  * codegraph prompt-hook  (hidden)
  *
- * A Claude Code `UserPromptSubmit` hook entry point. Reads `{prompt, cwd}` JSON
- * on stdin; for a structural/flow/impact prompt it runs `codegraph_explore` on
- * the indexed project and prints the result to stdout, which Claude injects into
- * the agent's context — so the agent's reflex grep/read has nothing left to find
- * and reliably uses CodeGraph (the adoption problem). Installed by the installer
- * into Claude's settings.json (opt-in, default-yes).
+ * A `UserPromptSubmit` hook entry point, for Claude Code and for Codex CLI
+ * (#3335): both pipe `{prompt, cwd, …}` JSON to the hook and add what it prints
+ * to the agent's context. For a structural/flow/impact prompt it runs
+ * `codegraph_explore` on the indexed project and prints the result to stdout —
+ * so the agent's reflex grep/read has nothing left to find and reliably uses
+ * CodeGraph (the adoption problem). Installed by the installer into Claude's
+ * settings.json or Codex's hooks.json (opt-in, default-yes).
  *
  * LOAD-BEARING: this must NEVER break the user's prompt. Every failure path —
  * kill-switch, non-structural prompt, no index, engine error — exits 0 with no
@@ -1711,7 +1770,7 @@ program
  */
 program
   .command('prompt-hook', { hidden: true })
-  .description('Claude UserPromptSubmit hook: inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
+  .description('UserPromptSubmit hook (Claude Code, Codex CLI): inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
   .action(async () => {
     try {
       // Kill-switch: lets a user disable the nudge without uninstalling /
@@ -3371,6 +3430,11 @@ program
           `The ${effective.decidedBy} environment variable overrides this choice — ` +
           `effective state right now: ${effective.enabled ? 'enabled' : 'disabled'}.`
         );
+      } else if (effective.decidedBy === 'dev-build') {
+        warn(
+          'This is a development build (it runs from a source checkout), which sends no telemetry. ' +
+          'The choice is saved for the releases on this machine; CODEGRAPH_TELEMETRY=1 switches this build on for a test.'
+        );
       }
       return;
     }
@@ -3384,6 +3448,7 @@ program
     const decidedBy: Record<typeof s.decidedBy, string> = {
       DO_NOT_TRACK: 'DO_NOT_TRACK environment variable',
       CODEGRAPH_TELEMETRY: 'CODEGRAPH_TELEMETRY environment variable',
+      'dev-build': 'development build: a source checkout sends nothing',
       config: 'your saved choice',
       default: 'default',
     };
