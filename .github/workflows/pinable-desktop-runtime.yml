@@ -1,6 +1,8 @@
 name: Pinable desktop runtimes
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch: {}
 
 permissions:
