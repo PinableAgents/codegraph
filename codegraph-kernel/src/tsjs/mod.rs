@@ -11,6 +11,7 @@
 
 mod extractors;
 mod fnref;
+mod arkts;
 use crate::textutil as util;
 
 use crate::buffers::{
@@ -21,7 +22,7 @@ use crate::buffers::{
 use crate::ids;
 use crate::langs;
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
@@ -29,6 +30,9 @@ pub enum Variant {
     Tsx,
     Javascript,
     Jsx,
+    /// ArkTS (`.ets`): TypeScript's walk plus the ArkUI shapes, with the
+    /// TypeScript-only language sets left out (tsjs/arkts.rs).
+    Arkts,
 }
 
 impl Variant {
@@ -38,13 +42,14 @@ impl Variant {
             "tsx" => Some(Variant::Tsx),
             "javascript" => Some(Variant::Javascript),
             "jsx" => Some(Variant::Jsx),
+            "arkts" => Some(Variant::Arkts),
             _ => None,
         }
     }
     /// TS-family (typescript/tsx): type annotations, interfaces, enums,
     /// aliases, visibility. The JS family lacks all of those hooks.
     fn is_ts(self) -> bool {
-        matches!(self, Variant::Typescript | Variant::Tsx)
+        matches!(self, Variant::Typescript | Variant::Tsx | Variant::Arkts)
     }
 }
 
@@ -344,11 +349,77 @@ pub struct Walker<'t> {
     /// The names a later statement exports, read from the source the first
     /// time one is asked for. See `is_exported_later`.
     later_exports: std::cell::OnceCell<HashSet<&'t str>>,
+    /// What ArkTS reads from a node's parent and siblings, recorded by one
+    /// pass over the tree (tsjs/arkts.rs). None for the other variants.
+    arkts: Option<arkts::ArktsTree<'t>>,
+    /// reExportImports (tree-sitter.ts): the import nodes `export … from`
+    /// statements made, which are no symbols of the file's own when the
+    /// parse warning counts them.
+    re_export_imports: usize,
+    /// The file's text as written, when a re-export's statement is read from
+    /// it (`TreeSitterExtractor.importSource`: TypeScript's preParse changed
+    /// the text and `blanksExportTypeStar(text as written)`). None for every
+    /// other file and every caller but `extract_file_as_written` and a part.
+    written: Option<Written<'t>>,
+}
+
+/// The text as written beside the text the walker parsed, which a pre-parse
+/// hook wrote from it: the same text unit for unit in UTF-16 but for blanked
+/// units (`crate::preparse`), so a node's text is read from it at the node's
+/// UTF-16 offsets, as `source.substring(node.startIndex, node.endIndex)`
+/// reads it. Not by row and column: Flow's `import\s+typeof` blank can take
+/// a line feed. The two indexes are built at the first read.
+pub(crate) struct Written<'t> {
+    text: &'t str,
+    index: std::cell::OnceCell<(crate::written::WrittenIndex, crate::written::WrittenIndex)>,
+}
+
+impl<'t> Written<'t> {
+    pub(crate) fn new(text: &'t str) -> Self {
+        Written { text, index: std::cell::OnceCell::new() }
+    }
+
+    /// `parsed[from..to]`'s place in the text as written.
+    fn slice(&self, parsed: &str, from: usize, to: usize) -> &'t str {
+        let (p, w) = self
+            .index
+            .get_or_init(|| (crate::written::WrittenIndex::new(parsed), crate::written::WrittenIndex::new(self.text)));
+        let a = w.byte_of_unit(self.text, p.unit_of_byte(from));
+        let b = w.byte_of_unit(self.text, p.unit_of_byte(to));
+        &self.text[a..b.max(a)]
+    }
 }
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
 pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut, String> {
+    extract_with(file_path, source, language, None)
+}
+
+/// [`extract`] of `source`, the text a pre-parse hook wrote, with the text
+/// as written when a re-export's statement is read from it (see [`Written`]).
+pub fn extract_with(file_path: &str, source: &str, language: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
+    extract_reading(file_path, source, source, language, as_written)
+}
+
+/// [`extract`] of a file whose hook writes stand-ins (`readAsWritten`:
+/// JavaScript's, `crate::preparse::reads_as_written`): the grammar parses
+/// `parsed`, the text the hook wrote, and every text the walker reads comes
+/// from `written`, the file's own, as `TreeSitterExtractor.extract` keeps
+/// `this.source` the text as written and gives the grammar the hook's output.
+/// A stand-in is an ASCII word of the length of the ASCII word it replaces,
+/// so the two texts have the same byte offsets, the same lines and the same
+/// UTF-16 columns: the tree's offsets are offsets of `written`.
+pub fn extract_as_written(file_path: &str, parsed: &str, written: &str, language: &str) -> Result<EmitOut, String> {
+    if parsed.len() != written.len() {
+        return Err(format!("the text a {language} hook wrote does not keep the offsets of the text as written"));
+    }
+    extract_reading(file_path, parsed, written, language, None)
+}
+
+/// The walk: the tree of `parsed`, every text read from `source` (the same
+/// text but where `extract_as_written` is given another).
+fn extract_reading(file_path: &str, parsed: &str, source: &str, language: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
     let variant = Variant::from_language(language)
         .ok_or_else(|| format!("tsjs walker does not handle language: {language}"))?;
     let grammar = langs::grammar_for(language)
@@ -359,20 +430,12 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-
-    // Files with parse ERRORS defer to the wasm extractor (the `defer:` prefix
-    // tells the TS side this is expected routing, not a malfunction). Reason:
-    // tree-sitter's error RECOVERY — same grammar, same core version — resolves
-    // differently under UTF-8 (native) vs UTF-16 (web-tree-sitter) parsing, so
-    // an erroring file's tree can differ between the paths (proven on vscode:
-    // `readonly import('x').T[]` recovered with the ERROR inside vs outside the
-    // type annotation). Erroring files are rare (0-0.42% across express/
-    // excalidraw/vscode) and per-file wasm fallback keeps routing graph-neutral
-    // by construction; clean files — 99.6%+ — stay on the fast path.
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    // A tree with an error is parsed again as UTF-16, the reference's own
+    // tree, when the text is all ASCII (policy `Ascii`: these grammars'
+    // scanners ask the platform about characters, so a text outside ASCII
+    // with an error still defers, `defer:`). See crate::tree and
+    // docs/design/kernel-error-trees.md. A clean file takes its UTF-8 tree.
+    let tree = crate::tree::parse(&mut parser, parsed, language)?;
 
     let mut w = Walker {
         src: source,
@@ -399,7 +462,16 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         scope_declarations: HashMap::new(),
         exported_member_fn: None,
         later_exports: std::cell::OnceCell::new(),
+        arkts: None,
+        re_export_imports: 0,
+        written: as_written.map(Written::new),
     };
+    // ArkTS is not one of TS_JS_CHAIN_LANGUAGES: it owns no object literals
+    // (ownsObjectLiterals), and its parents and siblings are read up front.
+    if variant == Variant::Arkts {
+        w.owns_objects = false;
+        w.arkts = Some(arkts::ArktsTree::read(tree.root_node(), source));
+    }
 
     // File node (TreeSitterExtractor.extract): id `file:<path>`, endLine =
     // newline count + 1, isExported explicitly false.
@@ -441,8 +513,18 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol, but for the import nodes of re-exports (`export … from`): a
+    // barrel whose other lines failed to parse has lost what it passes on.
+    let symbols = w.node_ids.len() - 1 - w.re_export_imports;
+    let errors = if tree.root_node().has_error() && symbols == 0 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -573,6 +655,8 @@ impl<'t> Walker<'t> {
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());
         let sig_ref = opt_str(&mut self.arena, extra.signature.as_deref());
+        // ArkTS's extractModifiers: the node's decorator names (NONE elsewhere).
+        let decorators_ref = self.arkts_decorators(node);
         let row = self.tables.push_node(&NodeRow {
             kind: node_kind_index(kind).unwrap(),
             visibility: extra.visibility.unwrap_or(0),
@@ -586,7 +670,7 @@ impl<'t> Walker<'t> {
             id: id_ref,
             docstring: doc_ref,
             signature: sig_ref,
-            decorators: NONE_STR,
+            decorators: decorators_ref,
             type_parameters: NONE_STR,
             return_type: NONE_STR,
             extra_json: NONE_STR,
@@ -738,6 +822,10 @@ impl<'t> Walker<'t> {
     // --- function-as-value refs (#756) -----------------------------------------
 
     fn maybe_capture_fn_refs(&mut self, node: Node<'t>) {
+        // FN_REF_SPECS has no ArkTS entry: nothing is captured.
+        if self.variant == Variant::Arkts {
+            return;
+        }
         let Some(mode) = fnref::dispatch(node.kind()) else { return };
         if self.stack.is_empty() {
             return;
@@ -857,6 +945,10 @@ impl<'t> Walker<'t> {
         } else if self.variant.is_ts() && kind == "interface_declaration" {
             self.extract_interface(node);
             skip_children = true;
+        } else if self.variant == Variant::Arkts && kind == "struct_declaration" {
+            // arktsExtractor.structTypes, after the interface arm (dispatchNode).
+            self.extract_struct(node);
+            skip_children = true;
         } else if self.variant.is_ts() && kind == "enum_declaration" {
             self.extract_enum(node);
             skip_children = true;
@@ -875,13 +967,18 @@ impl<'t> Walker<'t> {
             // Re-export: `export { X } from './y'`, `export * from './y'`. It
             // imports the module as `import … from` does (an import node and a
             // reference to the module), then links each re-exported name.
+            let before = self.node_ids.len();
             self.extract_import(node);
+            self.re_export_imports += self.node_ids.len() - before;
             self.emit_re_export_refs(node);
         } else if kind == "export_statement" && self.extract_default_export_object(node) {
             // `export default { … }`: a Vuex module, or any other object with
             // function members (#3393).
             skip_children = true;
         } else if kind == "call_expression" {
+            self.extract_call(node);
+        } else if self.variant == Variant::Arkts && matches!(kind, "arkui_component_expression" | "leading_dot_expression") {
+            // arktsExtractor.callTypes: the build() DSL's call shapes.
             self.extract_call(node);
         } else if kind == "new_expression" {
             self.extract_instantiation(node);
@@ -936,6 +1033,10 @@ impl<'t> Walker<'t> {
         } else if kind == "new_expression" {
             self.extract_instantiation(node);
         }
+        // arktsExtractor.callTypes: the build() DSL's call shapes.
+        if self.variant == Variant::Arkts && matches!(kind, "arkui_component_expression" | "leading_dot_expression") {
+            self.extract_call(node);
+        }
 
         // Local variable type annotations (TS family only).
         if self.variant.is_ts() && kind == "variable_declarator" {
@@ -948,19 +1049,25 @@ impl<'t> Walker<'t> {
         // useCallback(() => {…}, [])`). Mirrors TreeSitterExtractor's
         // reactHookBoundName.
         if is_function_type(kind) {
+            // `nestedName && nestedName !== '<anonymous>'`: an empty name (a
+            // `function` declaration whose name is a zero-width MISSING node)
+            // is no name, and the steps below are asked; such a function is
+            // walked as any node, its calls the enclosing scope's.
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            if !name.is_empty() && name != "<anonymous>" {
                 self.extract_function(node, None);
                 return;
             }
-            if let Some(bound) = self.react_hook_bound_name(node) {
+            // `if (hookBound)` / `if (wrapperBound)`: an empty bound name (a
+            // MISSING declarator name, a `''` key) binds nothing either.
+            if let Some(bound) = self.react_hook_bound_name(node).filter(|b| !b.is_empty()) {
                 self.extract_function(node, Some(bound));
                 return;
             }
             // `const run = Effect.fn("Session.run")(function* () {…})` (#1747):
             // the same declarator binding through a curried wrapper. Mirrors
             // TreeSitterExtractor's curriedWrapperBoundName.
-            if let Some(bound) = self.curried_wrapper_bound_name(node) {
+            if let Some(bound) = self.curried_wrapper_bound_name(node).filter(|b| !b.is_empty()) {
                 self.extract_function(node, Some(bound));
                 return;
             }
@@ -988,6 +1095,11 @@ impl<'t> Walker<'t> {
             self.extract_class(node);
             return;
         }
+        // arktsExtractor.structTypes (visitFunctionBody: after the class arm).
+        if self.variant == Variant::Arkts && kind == "struct_declaration" {
+            self.extract_struct(node);
+            return;
+        }
         if self.variant.is_ts() && kind == "enum_declaration" {
             self.extract_enum(node);
             return;
@@ -1008,6 +1120,10 @@ impl<'t> Walker<'t> {
     /// `variable_declarator` with a plain identifier name —
     /// `const NAME = () => {…}` / `= function () {…}`.
     fn declarator_bound_function(&self, node: Node<'t>) -> bool {
+        // JS-family only (declaratorBoundFunction): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return false;
+        }
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return false;
         }
@@ -1031,6 +1147,10 @@ impl<'t> Walker<'t> {
     /// must be the call's FIRST argument and the call's value must be bound
     /// directly by a `variable_declarator`.
     fn react_hook_bound_name(&self, node: Node<'t>) -> Option<String> {
+        // JS-family only (reactHookBoundName): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return None;
+        }
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return None;
         }
@@ -1082,6 +1202,10 @@ impl<'t> Walker<'t> {
     ///
     /// Mirrors TreeSitterExtractor's curriedWrapperBoundName.
     fn curried_wrapper_bound_name(&self, node: Node<'t>) -> Option<String> {
+        // JS-family only (curriedWrapperBoundName): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return None;
+        }
         if !matches!(
             node.kind(),
             "arrow_function" | "function_expression" | "generator_function"
@@ -1131,14 +1255,42 @@ impl<'t> Walker<'t> {
     /// extractName / extractNameRaw for the TS/JS configs.
     fn extract_name(&self, node: Node) -> String {
         // javascriptExtractor.resolveName: field_definition names its key the
-        // `property` field.
+        // `property` field. `if (hookName)`: an empty name (a zero-width
+        // MISSING key) is no name, and the steps below are asked instead.
         if !self.variant.is_ts() && node.kind() == "field_definition" {
             if let Some(prop) = node.child_by_field_name("property") {
-                return self.text(prop).to_string();
+                let text = self.text(prop);
+                if !text.is_empty() {
+                    return text.to_string();
+                }
             }
         }
+        // The `name` field, as written: the declarator and Lua branches of
+        // extractNameRaw read kinds these grammars do not have.
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
+        }
+        // extractNameRaw's `method_signature` without a `name` (written for
+        // Dart): the first identifier of an inner signature child. A TypeScript
+        // `method_signature` always has its `name` field (a MISSING node keeps
+        // it present), so this is the reference's text kept on reading alone.
+        if node.kind() == "method_signature" {
+            for child in node.named_children(&mut node.walk()) {
+                if matches!(
+                    child.kind(),
+                    "function_signature"
+                        | "getter_signature"
+                        | "setter_signature"
+                        | "constructor_signature"
+                        | "factory_constructor_signature"
+                ) {
+                    for inner in child.named_children(&mut child.walk()) {
+                        if inner.kind() == "identifier" {
+                            return self.text(inner).to_string();
+                        }
+                    }
+                }
+            }
         }
         if matches!(node.kind(), "arrow_function" | "function_expression" | "generator_function") {
             return "<anonymous>".to_string();
@@ -1157,10 +1309,8 @@ impl<'t> Walker<'t> {
         let mut sig = self.text(params).to_string();
         if self.variant.is_ts() {
             if let Some(ret) = node.child_by_field_name("return_type") {
-                let ret_text = self.text(ret);
-                let stripped = ret_text.strip_prefix(':').unwrap_or(ret_text).trim_start();
                 sig.push_str(": ");
-                sig.push_str(stripped);
+                sig.push_str(strip_type_colon(self.text(ret)));
             }
         }
         Some(sig)
@@ -1351,6 +1501,41 @@ fn has_export_declaration(block: Node) -> bool {
         }
     }
     false
+}
+
+/// `text.replace(/^:\s*/, '')` (getSignature's return type, extractProperty's
+/// type): a leading `:` and the JavaScript whitespace after it. A text that
+/// does not open with `:` is left as it is.
+fn strip_type_colon(text: &str) -> &str {
+    match text.strip_prefix(':') {
+        Some(rest) => rest.trim_start_matches(util::is_js_space),
+        None => text,
+    }
+}
+
+/// `text.replace(/\s+/g, '')` with JavaScript's `\s` (the callee and
+/// constructor chains of extractCall).
+fn strip_js_space(text: &str) -> String {
+    text.chars().filter(|&c| !util::is_js_space(c)).collect()
+}
+
+/// `/^styled\b/` (reactComponentHoc, isTypedStyledTemplate,
+/// isComponentWrapperCall). JavaScript's `\b` is ASCII without the `u` flag:
+/// `styledé` matches, as `é` is no word character there. (textutil's
+/// `styled_callee` spells a Unicode `\b`.)
+fn is_styled_callee(text: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^styled(?-u:\b)").expect("the styled pattern compiles")).is_match(text)
+}
+
+/// VUE_STORE_FILE_SIGNAL (tree-sitter.ts), every `\b` an ASCII one as
+/// JavaScript's is (cfscript.rs spells the same pattern).
+fn vue_store_signal() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?-u:\b)(?:defineStore|createStore|Vuex|mutations|actions|getters|namespaced)(?-u:\b)")
+            .expect("the store-file signal compiles")
+    })
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {

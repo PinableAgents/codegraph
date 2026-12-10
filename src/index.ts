@@ -305,6 +305,8 @@ export class CodeGraph {
     this.queries.setDeprioritizedPathMatcher(deprioritized);
 
     this.builtOrchestrator = null;
+    // A resolver replaced frees what the native kernel kept for it now.
+    this.builtResolver?.endKernelSession();
     this.builtResolver = null;
     if (!this.db.readOnly) {
       void this.orchestrator;
@@ -557,7 +559,10 @@ export class CodeGraph {
 
     try {
       try {
-        removeDatabaseFiles(dbPath);
+        // On Windows, give a server that holds the project only to read it,
+        // and so has no writer lock the rebuild could wait on, time to see the
+        // rebuild and close the database (it looks once a second).
+        removeDatabaseFiles(dbPath, { heldRetryMs: 10_000 });
       } catch (err) {
         // POSIX unlinks an open file fine; this fires mainly on Windows when a
         // live daemon/MCP server still holds the database. Turn the raw EBUSY into
@@ -655,6 +660,8 @@ export class CodeGraph {
     // Release file lock if held
     this.hasRebuildLock = false;
     this.fileLock.release();
+    // What the native kernel kept for the resolver goes with it.
+    this.builtResolver?.endKernelSession();
     this.db.close();
   }
 
